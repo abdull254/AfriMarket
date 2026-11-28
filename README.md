@@ -46,9 +46,14 @@ The system is designed to:
               |       |
              HDFS    MySQL
               |       |
-              +---+---+
-                  |
-             Streamlit Dashboard
+              |       +---- Streamlit Dashboard
+              |
+     Raw events archived in HDFS
+              |
+     Retraining job (retraining/retrain.sh)
+     train candidate -> compare with live model
+              |
+     promote only if better -> back to MLlib model
 
           Cassandra stores complaint records
           for complaint investigation and lookup.
@@ -83,6 +88,7 @@ The system is designed to:
 - `complaint_analysis.py` – complaint keyword tagging and link to transactions.
 - `tests/`, `parity_test.py` – feature tests and the training-vs-live feature check.
 - `results/` – outputs from the latest training run.
+- `retraining/` – the retraining loop: rebuild the training set, train a candidate, promote it only if it beats the live model.
 - `README_ML.md` – full details of the model, results, and live features.
 
 Trained model files are not stored in Git. Running `train_fraud_model.py` creates them.
@@ -426,6 +432,38 @@ The default maximum Kafka offsets per trigger is 500. The Spark master container
 On its first run the job prints `Seeded Redis with 24,000 historical transactions`. Later runs print `Redis already seeded`.
 
 Do not launch a second copy of the same streaming job against the existing checkpoint.
+
+### 12.1 Retraining the model
+
+The streaming job archives every transaction it scores in HDFS (`/fraud/stream/member2_raw_history`). The retraining job turns that archive into a new model, and only puts it live if it is better than the current one.
+
+`retraining/retrain.sh` runs on the VM (outside the containers) and does three steps:
+
+1. **Build the training set** (`retraining/prepare_retrain_data.py`). Combines the historical baseline (`/fraud/processed/member2_transaction_history`) with the archived stream events, drops duplicate TransactionIDs, and writes `/fraud/retrain/input_csv`. If fewer than 500 transactions are new since the last retrain, it stops here and keeps the live model.
+2. **Train a candidate** with the same `train_fraud_model.py` used for the first model (same features, time split, model comparison and threshold choice). It is saved to `/shared_data/member2_fraud_model_candidate`.
+3. **Compare and promote** (`retraining/compare_and_promote.py`). Scores the live model and the candidate on the same newest 15% of transactions, which neither model trained on. The candidate replaces the live model only if its AUC-PR is higher. Before replacing it, the live model and thresholds are copied to `/shared_data/member2_fraud_model_previous`. Every run is logged to `/fraud/retrain/log`.
+
+Run it from the repository folder while the stack is up:
+
+    ./retraining/retrain.sh
+
+Useful options:
+
+    ./retraining/retrain.sh --dry-run    # train and compare, but never replace the live model
+    ./retraining/retrain.sh --force      # retrain even if few new transactions arrived
+    ./retraining/retrain.sh --rollback   # put the previous model back
+
+The comparison table and the training reports are saved in the Spark container under `/shared_data/retrain_results/<date-time>/`. To see past decisions:
+
+    docker exec hadoop-container hdfs dfs -cat '/fraud/retrain/log/*.json'
+
+**After a promotion, restart the streaming job** (stop it with Ctrl+C and submit it again as in section 12). The running job keeps the model it loaded at startup, and the checkpoint makes it continue where it stopped.
+
+To retrain automatically every night at 2 AM, add this line with `crontab -e` on the VM (change the path to where the repository is):
+
+    0 2 * * * cd ~/AfriMarket && ./retraining/retrain.sh >> ~/afrimarket-retrain.log 2>&1
+
+Note: in this project the archived events carry the `isFraud` label from the dataset. In a real shop the label arrives later (chargebacks, confirmed complaints), so only transactions whose outcome is known would be used for retraining.
 
 ## 13. Verifying Results
 
