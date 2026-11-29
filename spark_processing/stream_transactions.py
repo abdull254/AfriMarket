@@ -45,6 +45,9 @@ spark = (
     .config("spark.hadoop.fs.defaultFS", HDFS)
     .config("spark.sql.autoBroadcastJoinThreshold", "-1")
     .config("spark.sql.shuffle.partitions", "8")
+    # Leave Spark cores free for other jobs (nightly retraining). Without this
+    # the stream takes every core and a retrain submitted next to it never starts.
+    .config("spark.cores.max", os.getenv("STREAM_MAX_CORES", "4"))
     .getOrCreate()
 )
 spark.sparkContext.setLogLevel("WARN")

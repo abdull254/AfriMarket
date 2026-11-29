@@ -467,6 +467,8 @@ The comparison table and the training reports are saved in the Spark container u
 
     docker exec hadoop-container hdfs dfs -cat '/fraud/retrain/log/*.json'
 
+The streaming job uses at most 4 Spark cores (`STREAM_MAX_CORES`), so retraining can run while it keeps scoring. A stream started before this change takes every core: stop it (Ctrl+C) before retraining, or restart it once with the new code.
+
 **After a promotion, restart the streaming job** (stop it with Ctrl+C and submit it again as in section 12). The running job keeps the model it loaded at startup, and the checkpoint makes it continue where it stopped.
 
 **Nightly retraining.** Retraining uses a lot of Spark CPU and memory, so it runs at night when the shop has the least traffic and live scoring is not slowed down. Turn it on once on the VM:
