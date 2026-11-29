@@ -163,6 +163,26 @@ The producer keys transaction messages by the card number (`card1`), so each car
 purchases land in one partition and reach Spark in time order. The Redis version
 assumes this.
 
+## Spend-velocity features and tuning (Nov 29)
+Added `amt_last_1h` and `amt_last_24h`: dollars the same customer spent in the previous
+hour and day. They are computed the same way in training (`features.py`) and live from
+Redis (`online_features.py`); `parity_test.py` shows 0 mismatches on all 30,000 purchases
+for both the memory and Redis versions.
+
+Boosted trees without raw IDs, all 30,000 rows, same 70/15/15 time split (AUC-PR):
+
+| Setup | Validation | Test |
+|---|---|---|
+| Old features, current settings | 0.386 | 0.399 |
+| **New features, current settings** | **0.394** | **0.403** |
+| New features, depth 4, 100 trees | 0.403 | 0.388 |
+| New features, depth 5, 120 trees, step 0.05, 80% sampling | 0.384 | 0.354 |
+| New features, depth 6, 100 trees, step 0.05, 80% sampling, min 20 per leaf | 0.390 | 0.358 |
+
+The new features help a little on both slices. None of the tuned settings beat the
+current ones reliably (the one that won on validation lost on test), so the model
+settings were left as they are.
+
 ## Known limits
 - `hour_of_day` comes from `TransactionDT`, which counts seconds from an unknown start
   point. It's a 24-hour cycle shifted by an unknown amount, not real clock time.
