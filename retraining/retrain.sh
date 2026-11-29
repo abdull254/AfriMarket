@@ -51,6 +51,24 @@ if [ -n "$ROLLBACK" ]; then
   exit 0
 fi
 
+HADOOP_CONTAINER="${HADOOP_CONTAINER:-hadoop-container}"
+hdfs_has() { docker exec "$HADOOP_CONTAINER" hdfs dfs -test -e "$1" 2>/dev/null; }
+
+if ! hdfs_has /fraud/processed/member2_transaction_history; then
+  echo "The transaction history is not in HDFS yet (/fraud/processed/member2_transaction_history)." >&2
+  echo "Load it first: README section 9.1, Steps 1 and 2. Then train the first model (Steps 3 and 4)." >&2
+  exit 1
+fi
+if ! hdfs_has /shared_data/member2_fraud_model; then
+  echo "Note: there is no live model yet (/shared_data/member2_fraud_model)."
+  echo "      This run's model will become the live model. To compare against a first model,"
+  echo "      train it first: README section 9.1, Steps 3 and 4."
+fi
+if ! hdfs_has /fraud/stream/member2_raw_history; then
+  echo "Note: the streaming job has not archived any transactions yet, so the new model"
+  echo "      would only see the same history. Run the stream and the producer first (sections 11 and 12)."
+fi
+
 echo "-- Step 1/3: build the training set"
 set +e
 submit /shared_data/prepare_retrain_data.py --min-new-rows "$MIN_NEW_ROWS"
