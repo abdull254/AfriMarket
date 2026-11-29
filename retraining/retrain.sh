@@ -11,6 +11,8 @@
 #   --force     retrain even if few new transactions arrived since the last run
 #   --dry-run   train and compare, but never replace the live model
 #   --rollback  put the previous model back and stop
+#   --nightly   for the scheduled run: first wait until live traffic is low
+#               (see retraining/install_nightly.sh), and skip tonight if it stays high
 #
 # After a promotion, restart the streaming job so it loads the new model.
 set -euo pipefail
@@ -22,12 +24,21 @@ MIN_NEW_ROWS="${MIN_NEW_ROWS:-500}"
 STAMP="$(date +%Y%m%d-%H%M%S)"
 RESULTS="/shared_data/retrain_results/${STAMP}"
 
-FORCE=0; DRY_RUN=""; ROLLBACK=""
+# Traffic check for --nightly: "busy" means more than MAX_TXN_PER_MIN transactions
+# a minute were scored over the last TRAFFIC_WINDOW_MIN minutes (from MySQL).
+MAX_TXN_PER_MIN="${MAX_TXN_PER_MIN:-20}"
+TRAFFIC_WINDOW_MIN="${TRAFFIC_WINDOW_MIN:-15}"
+WAIT_STEP_MIN="${WAIT_STEP_MIN:-15}"
+MAX_WAIT_MIN="${MAX_WAIT_MIN:-180}"
+MYSQL_CONTAINER="${MYSQL_CONTAINER:-afrimarket-mysql}"
+
+FORCE=0; DRY_RUN=""; ROLLBACK=""; NIGHTLY=0
 for arg in "$@"; do
   case "$arg" in
     --force) FORCE=1 ;;
     --dry-run) DRY_RUN="--dry-run" ;;
     --rollback) ROLLBACK="--rollback" ;;
+    --nightly) NIGHTLY=1 ;;
     *) echo "Unknown option: $arg" >&2; exit 1 ;;
   esac
 done
@@ -41,6 +52,32 @@ submit() {
 }
 
 echo "== $(date) AfriMarket retrain =="
+
+recent_traffic() {
+  docker exec "$MYSQL_CONTAINER" sh -c 'mysql -N -s -u"$MYSQL_USER" -p"$MYSQL_PASSWORD" -D fraud \
+    -e "SELECT COUNT(*) FROM scores WHERE stored_at >= NOW() - INTERVAL '"$TRAFFIC_WINDOW_MIN"' MINUTE"' 2>/dev/null
+}
+
+if [ "$NIGHTLY" = 1 ]; then
+  waited=0
+  limit=$((MAX_TXN_PER_MIN * TRAFFIC_WINDOW_MIN))
+  while true; do
+    n="$(recent_traffic || true)"
+    if ! [[ "$n" =~ ^[0-9]+$ ]]; then
+      echo "Could not read traffic from MySQL, retraining anyway."
+      break
+    fi
+    echo "Traffic: $n transactions scored in the last $TRAFFIC_WINDOW_MIN min (quiet if at most $limit)."
+    [ "$n" -le "$limit" ] && break
+    if [ "$waited" -ge "$MAX_WAIT_MIN" ]; then
+      echo "Traffic stayed high for $MAX_WAIT_MIN min. Skipping tonight, keeping the live model."
+      exit 0
+    fi
+    echo "Still busy, checking again in $WAIT_STEP_MIN min."
+    sleep $((WAIT_STEP_MIN * 60))
+    waited=$((waited + WAIT_STEP_MIN))
+  done
+fi
 for f in features.py train_fraud_model.py retraining/prepare_retrain_data.py \
          retraining/compare_and_promote.py; do
   docker cp "$REPO_DIR/$f" "$SPARK_CONTAINER:/shared_data/$(basename "$f")"

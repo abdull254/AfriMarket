@@ -88,7 +88,7 @@ The system is designed to:
 - `complaint_analysis.py` – complaint keyword tagging and link to transactions.
 - `tests/`, `parity_test.py` – feature tests and the training-vs-live feature check.
 - `results/` – outputs from the latest training run.
-- `retraining/` – the retraining loop: rebuild the training set, train a candidate, promote it only if it beats the live model.
+- `retraining/` – the retraining loop: rebuild the training set, train a candidate, promote it only if it beats the live model. Runs nightly when traffic is low (`install_nightly.sh`).
 - `README_ML.md` – full details of the model, results, and live features.
 
 Trained model files are not stored in Git. Running `train_fraud_model.py` creates them.
@@ -461,9 +461,13 @@ The comparison table and the training reports are saved in the Spark container u
 
 **After a promotion, restart the streaming job** (stop it with Ctrl+C and submit it again as in section 12). The running job keeps the model it loaded at startup, and the checkpoint makes it continue where it stopped.
 
-To retrain automatically every night at 2 AM, add this line with `crontab -e` on the VM (change the path to where the repository is):
+**Nightly retraining.** Retraining uses a lot of Spark CPU and memory, so it runs at night when the shop has the least traffic and live scoring is not slowed down. Turn it on once on the VM:
 
-    0 2 * * * cd ~/AfriMarket && ./retraining/retrain.sh >> ~/afrimarket-retrain.log 2>&1
+    ./retraining/install_nightly.sh          # every night at 2:00 AM, VM local time
+    ./retraining/install_nightly.sh 3:30     # or another time
+    ./retraining/install_nightly.sh --remove # turn it off
+
+This adds a cron job that runs `retrain.sh --nightly`. Before training, the nightly run checks live traffic in MySQL (`scores` written in the last 15 minutes). If more than 20 transactions a minute are still arriving, it waits and checks again every 15 minutes. If it is still busy after 3 hours, it skips that night and keeps the live model. The limits can be changed with the `MAX_TXN_PER_MIN`, `TRAFFIC_WINDOW_MIN`, `WAIT_STEP_MIN` and `MAX_WAIT_MIN` environment variables. Output goes to `retraining/nightly.log`.
 
 Note: in this project the archived events carry the `isFraud` label from the dataset. In a real shop the label arrives later (chargebacks, confirmed complaints), so only transactions whose outcome is known would be used for retraining.
 

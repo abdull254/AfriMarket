@@ -24,3 +24,4 @@ data/member2_training_transactions.csv
 
 # Test cache
 .pytest_cache/
+retraining/nightly.log
