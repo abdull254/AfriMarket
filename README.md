@@ -471,6 +471,8 @@ The streaming job uses at most 4 Spark cores (`STREAM_MAX_CORES`), so retraining
 
 **After a promotion, restart the streaming job** (stop it with Ctrl+C and submit it again as in section 12). The running job keeps the model it loaded at startup, and the checkpoint makes it continue where it stopped.
 
+**Dashboard.** Every retrain, rollback and cut-off change is also saved to the MySQL table `retrain_runs`, and the dashboard's **Model & Retraining** page shows the last retrain, whether the model was replaced and why, the live vs new model scores, the current cut-offs and the history.
+
 **Nightly retraining.** Retraining uses a lot of Spark CPU and memory, so it runs at night when the shop has the least traffic and live scoring is not slowed down. Turn it on once on the VM:
 
     ./retraining/install_nightly.sh          # every night at 2:00 AM, VM local time

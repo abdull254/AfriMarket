@@ -32,6 +32,7 @@ from pyspark.ml.evaluation import BinaryClassificationEvaluator
 from pyspark.ml.functions import vector_to_array
 
 from features import LABEL, TIME, NUMERIC, CATEGORICAL, clean, add_uid, add_features
+import model_log
 
 HDFS = "hdfs://hadoop-container:8020"
 
@@ -87,6 +88,8 @@ if args.rollback:
     if not exists(prev_model):
         sys.exit(f"No previous model at {prev_model}, nothing to roll back to.")
     copy_model(prev_model, prev_th, args.live_model, live_th)
+    r_at, b_at = read_thresholds(live_th)
+    model_log.record("rollback", r_at, b_at, reason="previous model restored by hand")
     print(f"Rolled back: {args.live_model} is now the previous model again. "
           f"Restart the streaming job to load it.")
     spark.stop()
@@ -157,6 +160,15 @@ if promote:
     copy_model(args.candidate_model, cand_th, args.live_model, live_th)
     print(f"Promoted the candidate to {args.live_model}. "
           f"Restart the streaming job to start scoring with it.")
+
+if promote:
+    in_use = (candidate["review_at"], candidate["block_at"])
+elif live is not None:
+    in_use = (live["review_at"], live["block_at"])
+else:
+    in_use = (None, None)
+model_log.record("retrain", *in_use, live=live, candidate=candidate, promoted=promote,
+                 dry_run=args.dry_run, reason=reason, rows_total=rows_total, rows_compared=n_test)
 
 entry = {
     "run_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),

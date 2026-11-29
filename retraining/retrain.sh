@@ -81,7 +81,7 @@ if [ "$NIGHTLY" = 1 ]; then
   done
 fi
 for f in features.py train_fraud_model.py retraining/prepare_retrain_data.py \
-         retraining/compare_and_promote.py; do
+         retraining/compare_and_promote.py retraining/model_log.py; do
   docker cp "$REPO_DIR/$f" "$SPARK_CONTAINER:/shared_data/$(basename "$f")"
 done
 
