@@ -8,7 +8,7 @@ from pyspark.ml.functions import vector_to_array
 
 sys.path.insert(0, "/shared_data")
 import features
-from online_features import ONLINE, RedisStore, compute_online_features
+from online_features import KEY_VERSION, ONLINE, RedisStore, compute_online_features
 
 HDFS = os.getenv("HDFS_URI", "hdfs://hadoop-container:8020")
 KAFKA = os.getenv("KAFKA_BOOTSTRAP", "kafka-recovery:9092")
@@ -27,7 +27,8 @@ MAX_OFFSETS = os.getenv("MAX_OFFSETS_PER_TRIGGER", "500")
 REDIS_HOST = os.getenv("REDIS_HOST", "redis")
 REDIS_PORT = int(os.getenv("REDIS_PORT", "6379"))
 # Set once the HDFS history has been loaded into Redis, so restarts skip it.
-SEEDED_KEY = "afrimarket:seeded:" + HISTORY_PATH
+# Includes the feature version, so new features get a freshly seeded Redis.
+SEEDED_KEY = f"afrimarket:seeded:{KEY_VERSION}:" + HISTORY_PATH
 
 COLUMNS = [
     "TransactionID", "TransactionDT", "TransactionAmt",

@@ -455,6 +455,14 @@ Useful options:
     ./retraining/retrain.sh --force      # retrain even if few new transactions arrived
     ./retraining/retrain.sh --rollback   # put the previous model back
 
+**Changing the REVIEW cut-off.** Training picks the REVIEW and BLOCK cut-offs that save the most money on validation. To set them yourself:
+
+    ./retraining/set_thresholds.sh              # show the current cut-offs
+    ./retraining/set_thresholds.sh 0.5          # REVIEW at 0.5 (BLOCK unchanged)
+    ./retraining/set_thresholds.sh 0.5 0.9      # REVIEW at 0.5, BLOCK at 0.9
+
+A lower REVIEW cut-off sends more orders to analysts and catches more fraud; a higher one gives fewer false alarms. Restart the streaming job afterwards. Retraining picks new cut-offs each time; to keep your own, run it as `REVIEW_AT=0.5 ./retraining/retrain.sh` (values in 0.05 steps).
+
 The comparison table and the training reports are saved in the Spark container under `/shared_data/retrain_results/<date-time>/`. To see past decisions:
 
     docker exec hadoop-container hdfs dfs -cat '/fraud/retrain/log/*.json'

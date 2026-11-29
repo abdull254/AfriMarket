@@ -14,6 +14,8 @@
 #   --nightly   for the scheduled run: first wait until live traffic is low
 #               (see retraining/install_nightly.sh), and skip tonight if it stays high
 #
+# REVIEW_AT=0.5 (and BLOCK_AT=0.9) fix the cut-offs instead of letting training pick them.
+#
 # After a promotion, restart the streaming job so it loads the new model.
 set -euo pipefail
 
@@ -123,7 +125,8 @@ echo "-- Step 2/3: train the candidate model"
 submit /shared_data/train_fraud_model.py \
   --transactions "$HDFS/fraud/retrain/input_csv" \
   --model-dir /shared_data/member2_fraud_model_candidate \
-  --results-dir "$RESULTS"
+  --results-dir "$RESULTS" \
+  ${REVIEW_AT:+--review-at "$REVIEW_AT"} ${BLOCK_AT:+--block-at "$BLOCK_AT"}
 
 echo "-- Step 3/3: compare with the live model and promote if better"
 submit /shared_data/compare_and_promote.py --results-dir "$RESULTS" $DRY_RUN

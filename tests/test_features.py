@@ -57,3 +57,13 @@ def test_same_second_purchases_do_not_count_each_other(spark):
     f = feats(spark, ROWS + [(7, 2000, 40.0, 111, 200)])               # same card, same second as txn 3
     assert f[3].uid_prev_txns == 2 and f[7].uid_prev_txns == 2
     assert f[3].txns_last_1h == f[7].txns_last_1h == 2
+
+
+def test_spend_velocity(spark):
+    f = feats(spark, ROWS)
+    assert f[1].amt_last_1h == 0 and f[1].amt_last_24h == 0              # nothing spent before
+    assert f[3].amt_last_1h == pytest.approx(30.0)                      # 10 + 20, not itself
+    assert f[4].amt_last_24h == 0                                       # other customer
+    later = feats(spark, ROWS + [(8, 5000, 1.0, 111, 200)])             # > 1 h after txn 1
+    assert later[8].amt_last_1h == pytest.approx(20.0 + 99.5)
+    assert later[8].amt_last_24h == pytest.approx(10.0 + 20.0 + 99.5)

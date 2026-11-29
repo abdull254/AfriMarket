@@ -34,7 +34,8 @@ The trained model is not stored in git. Running the training job creates it
    The model and the thresholds are chosen on validation. The test set is only
    used at the end to report results, so nothing is tuned on the numbers we report.
 2. **Customer features, with no leakage.** A rough customer ID (card1 + addr1), then
-   transactions in the last hour and 24 hours, seconds since that card's last purchase,
+   transactions in the last hour and 24 hours, dollars spent in the last hour and 24 hours
+   (spend velocity), seconds since that card's last purchase,
    amount compared with that card's past average, hour of day, and the cents part of the
    amount. Each one counts only the same customer's purchases with a strictly earlier
    timestamp, so a purchase never counts itself or another purchase in the same second
