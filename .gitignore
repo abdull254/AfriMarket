@@ -13,14 +13,21 @@ derby.log
 
 # Mac
 .DS_Store
-
-# Local credentials and recovery data
+# Private environment files
 .env
-kafka-recovery/
+.env.*
+!.env.example
 
-# Local training extract and editor backups
-data/member2_training_transactions.csv
-*.bak
+# Python temporary files
+__pycache__/
+*.pyc
+.venv/
 
-# Test cache
-.pytest_cache/
+# Logs
+*.log
+
+# Editor settings
+.vscode/
+
+# Spark dependency cache (generated)
+spark_processing/ivy2/

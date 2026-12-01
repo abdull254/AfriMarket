@@ -1,14 +1,12 @@
 import os
 import sys
 
-import redis
 from pyspark.sql import SparkSession, functions as F
 from pyspark.ml import PipelineModel
 from pyspark.ml.functions import vector_to_array
 
 sys.path.insert(0, "/shared_data")
 import features
-from online_features import ONLINE, RedisStore, compute_online_features
 
 HDFS = os.getenv("HDFS_URI", "hdfs://hadoop-container:8020")
 KAFKA = os.getenv("KAFKA_BOOTSTRAP", "kafka-recovery:9092")
@@ -24,11 +22,6 @@ CHECKPOINT_PATH = HDFS + "/fraud/checkpoints/member2_transaction_scoring"
 
 MAX_OFFSETS = os.getenv("MAX_OFFSETS_PER_TRIGGER", "500")
 
-REDIS_HOST = os.getenv("REDIS_HOST", "redis")
-REDIS_PORT = int(os.getenv("REDIS_PORT", "6379"))
-# Set once the HDFS history has been loaded into Redis, so restarts skip it.
-SEEDED_KEY = "afrimarket:seeded:" + HISTORY_PATH
-
 COLUMNS = [
     "TransactionID", "TransactionDT", "TransactionAmt",
     "card1", "card2", "card3", "card5", "addr1", "dist1",
@@ -42,42 +35,26 @@ spark = (
     .master("spark://afrimarket-spark-master:7077")
     .appName("AfriMarketContinuousFraudScoring")
     .config("spark.hadoop.fs.defaultFS", HDFS)
+    .config("spark.hadoop.dfs.replication", "1")
     .config("spark.sql.autoBroadcastJoinThreshold", "-1")
     .config("spark.sql.shuffle.partitions", "8")
     .getOrCreate()
 )
 spark.sparkContext.setLogLevel("WARN")
 
-# Live customer features come from Redis (online_features.py), not from HDFS.
-# HDFS is read once at startup: to seed Redis with the purchase history and to
-# know which transactions are already part of that history.
-store = RedisStore(redis.Redis(host=REDIS_HOST, port=REDIS_PORT, socket_timeout=0.2))
-
+# Use the existing 24,000-row HDFS history as the baseline.
 baseline_raw = spark.read.parquet(HISTORY_PATH).select(*COLUMNS)
 event_schema = baseline_raw.schema
 
-baseline_ids = baseline_raw.select(
+baseline = (
+    features.add_uid(features.clean(baseline_raw))
+    .withColumn("_is_new", F.lit(False))
+    .persist()
+)
+
+baseline_ids = baseline.select(
     F.col("TransactionID").cast("long").alias("baseline_id")
-).distinct().cache()
-
-FEATURE_KEYS = ["TransactionID", "TransactionDT", "TransactionAmt", "card1", "addr1"]
-
-
-def seed_redis():
-    """Replay the HDFS history through the feature store once, in time order,
-    so returning customers are not scored as first-time customers."""
-    if store.r.get(SEEDED_KEY):
-        print("Redis already seeded from", HISTORY_PATH)
-        return
-    rows = [r.asDict() for r in baseline_raw.select(*FEATURE_KEYS).collect()]
-    feats = compute_online_features(rows, store)
-    if any(f["features_degraded"] for f in feats):
-        raise RuntimeError("Redis failed while seeding the history; not marking it as seeded.")
-    store.r.set(SEEDED_KEY, len(rows))
-    print(f"Seeded Redis with {len(rows):,} historical transactions")
-
-
-seed_redis()
+).distinct()
 
 model = PipelineModel.load(MODEL_PATH)
 threshold = spark.read.json(THRESHOLD_PATH).first()
@@ -87,6 +64,30 @@ if threshold is None:
 
 REVIEW_AT = float(threshold["review_at"])
 BLOCK_AT = float(threshold["block_at"])
+
+
+def read_prior_stream_batches(current_batch_id):
+    """Read previous raw batches, excluding the current batch for retry safety."""
+    root = spark._jvm.org.apache.hadoop.fs.Path(RAW_HISTORY_PATH)
+    fs = root.getFileSystem(spark._jsc.hadoopConfiguration())
+
+    if not fs.exists(root):
+        return None
+
+    statuses = fs.listStatus(root)
+    current_name = f"batch_id={current_batch_id}"
+
+    paths = [
+        str(status.getPath())
+        for status in statuses
+        if status.isDirectory()
+        and status.getPath().getName() != current_name
+    ]
+
+    if not paths:
+        return None
+
+    return spark.read.parquet(*paths).select(*COLUMNS)
 
 
 def save_mysql(rows):
@@ -112,9 +113,30 @@ def save_mysql(rows):
             decision = VALUES(decision)
     """
 
+
     try:
         with connection.cursor() as cursor:
+            # Save transaction scores
             cursor.executemany(sql, rows)
+
+            # Automatically create cases for REVIEW transactions only
+            review_rows = [
+                (transaction_id,)
+                for transaction_id, transaction_dt, risk_score, decision in rows
+                if decision == "REVIEW"
+            ]
+
+            if review_rows:
+                cursor.executemany(
+                    """
+                    INSERT INTO investigation_cases (TransactionID)
+                    VALUES (%s)
+                    ON DUPLICATE KEY UPDATE
+                        TransactionID = TransactionID
+                    """,
+                    review_rows
+                )
+
         connection.commit()
     except Exception:
         connection.rollback()
@@ -140,94 +162,113 @@ def handle_batch(kafka_batch, batch_id):
         print(f"Batch {batch_id}: no valid events")
         return
 
-    # Skip transactions that are already part of the training history.
-    new_raw = parsed.select(*COLUMNS).join(
-        baseline_ids,
-        F.col("TransactionID").cast("long") == F.col("baseline_id"),
-        "left_anti"
-    )
+    prior_raw = read_prior_stream_batches(batch_id)
 
-    # A micro-batch is small (at most MAX_OFFSETS_PER_TRIGGER rows), so the
-    # feature lookup runs on the driver: read each card's totals from Redis,
-    # then add the purchase. Re-sent transactions get their cached features.
-    rows = [r.asDict() for r in new_raw.select(*FEATURE_KEYS).collect()]
-    if not rows:
-        print(f"Batch {batch_id}: all transactions already processed")
-        return
-
-    feats = compute_online_features(rows, store)
-    feat_df = spark.createDataFrame(
-        [(int(r["TransactionID"]), *[float(f[c]) for c in ONLINE], f["features_degraded"])
-         for r, f in zip(rows, feats)],
-        "TransactionID long, " + ", ".join(f"{c} double" for c in ONLINE)
-        + ", features_degraded boolean"
-    )
-
-    # Same row features and missing-value rules as training (features.py).
-    prepared = features.fill_missing(
-        features.add_row_features(features.clean(new_raw))
-        .withColumn("TransactionID", F.col("TransactionID").cast("long"))
-        .join(feat_df, "TransactionID", "left")
-    )
-
-    scored = (
-        model.transform(prepared)
-        .withColumn("risk_score", vector_to_array("probability")[1])
-        .withColumn(
-            "decision",
-            F.when(
-                F.col("risk_score") >= BLOCK_AT,
-                # Never auto-block on incomplete information: send to an analyst instead.
-                F.when(F.col("features_degraded"), "REVIEW").otherwise("BLOCK")
-            )
-             .when(F.col("risk_score") >= REVIEW_AT, "REVIEW")
-             .otherwise("APPROVE")
+    if prior_raw is not None:
+        prior_stream = (
+            features.add_uid(features.clean(prior_raw))
+            .withColumn("_is_new", F.lit(False))
         )
-        .withColumn("scored_at", F.current_timestamp())
-        .select(
-            F.col("TransactionID").cast("long").alias("TransactionID"),
-            F.col("TransactionDT").cast("double").alias("TransactionDT"),
-            "isFraud", "risk_score", "prediction", "decision",
-            "features_degraded", "scored_at"
+        prior_ids = prior_stream.select(
+            F.col("TransactionID").cast("long").alias("baseline_id")
+        ).distinct()
+        seen_ids = baseline_ids.unionByName(prior_ids).distinct()
+    else:
+        prior_stream = None
+        seen_ids = baseline_ids
+
+    new_rows = (
+        features.add_uid(features.clean(parsed.select(*COLUMNS)))
+        .join(
+            seen_ids,
+            F.col("TransactionID").cast("long") == F.col("baseline_id"),
+            "left_anti"
         )
-        .persist()
+        .withColumn("_is_new", F.lit(True))
     )
+
+    new_rows.persist()
 
     try:
-        count = scored.count()
-
-        if count == 0:
-            print(f"Batch {batch_id}: no new records to score")
+        if new_rows.isEmpty():
+            print(f"Batch {batch_id}: all transactions already processed")
             return
 
-        # Save scores separately from the existing batch-scoring results.
-        batch_path = f"{OUTPUT_PATH}/batch_id={batch_id}"
-        scored.write.mode("overwrite").parquet(batch_path)
+        customer_uids = F.broadcast(new_rows.select("uid").distinct())
 
-        rows = [
-            (
-                int(r.TransactionID),
-                float(r.TransactionDT) if r.TransactionDT is not None else None,
-                float(r.risk_score),
-                r.decision
+        customer_history = baseline.join(customer_uids, "uid", "inner")
+
+        if prior_stream is not None:
+            previous_customer_history = prior_stream.join(
+                customer_uids, "uid", "inner"
             )
-            for r in scored.select(
-                "TransactionID", "TransactionDT", "risk_score", "decision"
-            ).collect()
-        ]
+            customer_history = customer_history.unionByName(
+                previous_customer_history, allowMissingColumns=True
+            )
 
-        # MySQL uses TransactionID as the primary key, making retries safe.
-        save_mysql(rows)
+        combined = customer_history.unionByName(
+            new_rows, allowMissingColumns=True
+        )
 
-        # Keep the raw events in the HDFS data lake for retraining.
-        raw_batch_path = f"{RAW_HISTORY_PATH}/batch_id={batch_id}"
-        new_raw.write.mode("overwrite").parquet(raw_batch_path)
+        prepared = features.add_features(combined).filter(F.col("_is_new"))
 
-        print(f"Batch {batch_id}: saved {count} scores to HDFS and MySQL")
-        scored.groupBy("decision").count().orderBy("decision").show()
+        scored = (
+            model.transform(prepared)
+            .withColumn("risk_score", vector_to_array("probability")[1])
+            .withColumn(
+                "decision",
+                F.when(F.col("risk_score") >= BLOCK_AT, "BLOCK")
+                 .when(F.col("risk_score") >= REVIEW_AT, "REVIEW")
+                 .otherwise("APPROVE")
+            )
+            .withColumn("scored_at", F.current_timestamp())
+            .select(
+                F.col("TransactionID").cast("long").alias("TransactionID"),
+                F.col("TransactionDT").cast("double").alias("TransactionDT"),
+                "isFraud", "risk_score", "prediction", "decision", "scored_at"
+            )
+            .persist()
+        )
 
+        try:
+            count = scored.count()
+
+            if count == 0:
+                print(f"Batch {batch_id}: no new records to score")
+                return
+
+            # Save scores separately from the existing batch-scoring results.
+            batch_path = f"{OUTPUT_PATH}/batch_id={batch_id}"
+            scored.write.mode("overwrite").parquet(batch_path)
+
+            rows = [
+                (
+                    int(r.TransactionID),
+                    float(r.TransactionDT) if r.TransactionDT is not None else None,
+                    float(r.risk_score),
+                    r.decision
+                )
+                for r in scored.select(
+                    "TransactionID", "TransactionDT", "risk_score", "decision"
+                ).collect()
+            ]
+
+            # MySQL uses TransactionID as the primary key, making retries safe.
+            save_mysql(rows)
+
+            # Persist raw events only after the score sinks succeed.
+            raw_batch_path = f"{RAW_HISTORY_PATH}/batch_id={batch_id}"
+            new_rows.select(*COLUMNS).write.mode("overwrite").parquet(
+                raw_batch_path
+            )
+
+            print(f"Batch {batch_id}: saved {count} scores to HDFS and MySQL")
+            scored.groupBy("decision").count().orderBy("decision").show()
+
+        finally:
+            scored.unpersist()
     finally:
-        scored.unpersist()
+        new_rows.unpersist()
 
 
 query = (
@@ -250,9 +291,8 @@ query = (
 print("AfriMarket continuous fraud scoring is running.")
 print("Kafka:", KAFKA, "Topic:", TOPIC)
 print("Historical baseline:", HISTORY_PATH)
-print("Live features: Redis at", f"{REDIS_HOST}:{REDIS_PORT}")
 print("HDFS scores:", OUTPUT_PATH)
-print("Raw event archive:", RAW_HISTORY_PATH)
+print("Rolling raw history:", RAW_HISTORY_PATH)
 print("Checkpoint:", CHECKPOINT_PATH)
 print("Maximum offsets per trigger:", MAX_OFFSETS)
 print("Thresholds: REVIEW >=", REVIEW_AT, "BLOCK >=", BLOCK_AT)
