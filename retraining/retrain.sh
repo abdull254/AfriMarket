@@ -18,7 +18,7 @@
 #
 # After a promotion, restart the stream so it loads the new model:
 #   docker compose restart spark-streaming
-set -euo pipefail
+set -Eeuo pipefail
 
 REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 SPARK_CONTAINER="${SPARK_CONTAINER:-afrimarket-spark-master}"
@@ -66,6 +66,22 @@ submit() {
 
 echo "== $(date) AfriMarket retrain =="
 
+docker exec "$SPARK_CONTAINER" mkdir -p "$WORK"
+for f in features.py train_fraud_model.py retraining/prepare_retrain_data.py \
+         retraining/compare_and_promote.py retraining/model_log.py; do
+  docker cp "$REPO_DIR/$f" "$SPARK_CONTAINER:$WORK/$(basename "$f")"
+done
+
+# Record skipped or failed runs too, so the dashboard shows them.
+log_event() {
+  docker exec -e MYSQL_HOST="$MYSQL_CONTAINER" \
+    -e MYSQL_USER="$MYSQL_USER_VAL" -e MYSQL_PASSWORD="$MYSQL_PASSWORD_VAL" \
+    -e EVENT="$1" -e REASON="$2" -e WORK="$WORK" "$SPARK_CONTAINER" \
+    python -c 'import os, sys; sys.path.insert(0, os.environ["WORK"]); import model_log; model_log.record(os.environ["EVENT"], reason=os.environ["REASON"])' \
+    || true
+}
+trap 'log_event failed "retrain.sh stopped with an error (see its output or retraining/nightly.log)"' ERR
+
 recent_traffic() {
   docker exec "$MYSQL_CONTAINER" sh -c 'mysql -N -s -u"$MYSQL_USER" -p"$MYSQL_PASSWORD" -D fraud \
     -e "SELECT COUNT(*) FROM scores WHERE stored_at >= NOW() - INTERVAL '"$TRAFFIC_WINDOW_MIN"' MINUTE"' 2>/dev/null
@@ -84,6 +100,7 @@ if [ "$NIGHTLY" = 1 ]; then
     [ "$n" -le "$limit" ] && break
     if [ "$waited" -ge "$MAX_WAIT_MIN" ]; then
       echo "Traffic stayed high for $MAX_WAIT_MIN min. Skipping tonight, keeping the live model."
+      log_event skipped "traffic stayed high for $MAX_WAIT_MIN min"
       exit 0
     fi
     echo "Still busy, checking again in $WAIT_STEP_MIN min."
@@ -91,11 +108,6 @@ if [ "$NIGHTLY" = 1 ]; then
     waited=$((waited + WAIT_STEP_MIN))
   done
 fi
-docker exec "$SPARK_CONTAINER" mkdir -p "$WORK"
-for f in features.py train_fraud_model.py retraining/prepare_retrain_data.py \
-         retraining/compare_and_promote.py retraining/model_log.py; do
-  docker cp "$REPO_DIR/$f" "$SPARK_CONTAINER:$WORK/$(basename "$f")"
-done
 
 if [ -n "$ROLLBACK" ]; then
   submit "$WORK/compare_and_promote.py" --rollback
@@ -120,15 +132,15 @@ if ! hdfs_has /fraud/stream/member2_raw_history; then
 fi
 
 echo "-- Step 1/3: build the training set"
-set +e
-submit "$WORK/prepare_retrain_data.py" --min-new-rows "$MIN_NEW_ROWS"
-rc=$?
-set -e
+rc=0
+submit "$WORK/prepare_retrain_data.py" --min-new-rows "$MIN_NEW_ROWS" || rc=$?
 if [ "$rc" = 3 ]; then
   echo "Not enough new transactions, keeping the live model. Done."
+  log_event skipped "fewer than $MIN_NEW_ROWS new transactions since the last retrain"
   exit 0
 elif [ "$rc" != 0 ]; then
   echo "Building the training set failed (exit $rc)." >&2
+  log_event failed "building the training set failed (exit $rc)"
   exit "$rc"
 fi
 

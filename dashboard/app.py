@@ -583,7 +583,7 @@ def transaction_line_chart(trend):
             "Series:N",
             alt.Tooltip("Transactions:Q", format=","),
         ],
-    ).properties(height=300).interactive()
+    ).properties(height=300)
 
 
 def risk_distribution_chart(data):
@@ -638,7 +638,7 @@ def flagged_rate_chart(trend):
             alt.Tooltip("flagged_rate:Q", title="Flagged rate", format=".1%"),
             alt.Tooltip("total:Q", title="Transactions"),
         ],
-    ).properties(height=280).interactive()
+    ).properties(height=280)
 
 
 def get_scores(bounds=None, decisions=None, search=""):
@@ -1180,6 +1180,53 @@ def fmt(value, style):
     return f"{float(value):.3f}"
 
 
+def to_central(value):
+    """MySQL TIMESTAMP values come back as naive UTC; show them in Central time."""
+    stamp = pd.Timestamp(value)
+    if stamp.tzinfo is None:
+        stamp = stamp.tz_localize("UTC")
+    return stamp.tz_convert(REPORT_TZ)
+
+
+def model_info():
+    """Current model facts for the Overview, Management and Monitoring pages.
+    Returns None when no retrain has been logged yet or MySQL is unavailable."""
+    try:
+        runs = get_retrain_runs()
+    except Exception:
+        return None
+    if runs.empty:
+        return None
+    promoted = runs[runs["promoted"].astype(bool)]
+    cutoffs = runs[runs["review_at"].notna()]
+    return {
+        "last_run": runs.iloc[0],
+        "last_promotion": promoted.iloc[0] if not promoted.empty else None,
+        "promotion_times": [to_central(t) for t in promoted["run_at"]],
+        "review_at": cutoffs.iloc[0]["review_at"] if not cutoffs.empty else None,
+        "block_at": cutoffs.iloc[0]["block_at"] if not cutoffs.empty else None,
+    }
+
+
+def with_model_changes(chart, trend, info):
+    """Overlay a dotted 'New model' line at each promotion inside the chart's time range."""
+    if not info or not info["promotion_times"] or trend.empty:
+        return chart
+    start, end = trend["bucket"].min(), trend["bucket"].max()
+    times = [t for t in info["promotion_times"] if start <= t <= end]
+    if not times:
+        return chart
+    marks = pd.DataFrame({"when": [t.tz_localize(None) for t in times], "label": "New model"})
+    rule = alt.Chart(marks).mark_rule(color="#334155", strokeDash=[5, 4], strokeWidth=1.5).encode(
+        x="when:T",
+        tooltip=[alt.Tooltip("when:T", title="New model went live", format="%b %d, %H:%M")],
+    )
+    text = alt.Chart(marks).mark_text(
+        align="left", baseline="top", dx=4, color="#334155", fontSize=11, fontWeight="bold"
+    ).encode(x="when:T", y=alt.value(2), text="label:N")
+    return alt.layer(chart, rule, text)
+
+
 logo_path = Path(__file__).with_name("afrimarket_logo.png")
 with st.sidebar:
     if logo_path.is_file():
@@ -1323,7 +1370,7 @@ if page == "Overview":
                 trend = transaction_trend(bounds, period)
 
                 if not trend.empty:
-                    st.altair_chart(transaction_line_chart(trend), use_container_width=True)
+                    st.altair_chart(transaction_line_chart(trend).interactive(), use_container_width=True)
 
                 left, right = st.columns(2)
 
@@ -1343,9 +1390,18 @@ if page == "Overview":
                 r2.metric("Flagged Transactions", f"{flagged:,}")
                 r3.metric("Flagged Rate", f"{flagged_rate:.1%}")
 
+                info = model_info()
+                if info and info["review_at"] is not None:
+                    updated = (to_central(info["last_promotion"]["run_at"]).strftime("%b %d")
+                               if info["last_promotion"] is not None else "not yet retrained")
+                    st.caption(
+                        f":material/model_training: Scored by the model updated {updated} · "
+                        f"REVIEW at {info['review_at']:.2f} · BLOCK at {info['block_at']:.2f}"
+                    )
+
                 if not trend.empty:
                     st.subheader("Flagged Rate Trend")
-                    st.altair_chart(flagged_rate_chart(trend), use_container_width=True)
+                    st.altair_chart(flagged_rate_chart(trend).interactive(), use_container_width=True)
 
             else:
                 st.info("No transactions were recorded during the selected period.")
@@ -2131,6 +2187,26 @@ elif page == "Management":
 
         st.caption("Changes are compared with the preceding interval of equal duration. pp = percentage points.")
 
+        info = model_info()
+        st.subheader("Model Performance")
+        if info and info["last_promotion"] is not None:
+            m = info["last_promotion"]
+            k1, k2, k3, k4 = st.columns(4)
+            k1.metric(":material/model_training: Model AUC-PR", fmt(m["candidate_auc_pr"], "num"),
+                      delta=(f"{m['candidate_auc_pr'] - m['live_auc_pr']:+.3f} vs previous"
+                             if pd.notna(m["live_auc_pr"]) else None),
+                      help="Precision-recall score on the newest transactions, which the model never trained on.")
+            k2.metric("Fraud Dollars Caught", fmt(m["candidate_pct_caught"], "pct"),
+                      help="Share of fraud dollars sent to REVIEW or BLOCK on that held-out data.")
+            k3.metric("Model Updated", to_central(m["run_at"]).strftime("%b %d, %Y"))
+            k4.metric("REVIEW / BLOCK at",
+                      f"{fmt(info['review_at'], 'num')} / {fmt(info['block_at'], 'num')}")
+            st.caption("Dotted lines on the trend charts below mark when a new model went live. "
+                       "Details on the Model & Retraining page.")
+        else:
+            st.info("No retrained model yet. Model results appear here after the first retrain "
+                    "(see the Model & Retraining page).")
+
         st.divider()
 
         if total:
@@ -2139,7 +2215,10 @@ elif page == "Management":
             trend = transaction_trend(bounds, period)
 
             if not trend.empty:
-                st.altair_chart(transaction_line_chart(trend), use_container_width=True)
+                st.altair_chart(
+                    with_model_changes(transaction_line_chart(trend), trend, info).interactive(),
+                    use_container_width=True,
+                )
 
             st.subheader("Model Decision Analysis")
 
@@ -2168,7 +2247,10 @@ elif page == "Management":
 
             if not trend.empty:
                 st.subheader("Fraud Risk Trend")
-                st.altair_chart(flagged_rate_chart(trend), use_container_width=True)
+                st.altair_chart(
+                    with_model_changes(flagged_rate_chart(trend), trend, info).interactive(),
+                    use_container_width=True,
+                )
 
         else:
             st.info("No transactions were recorded during the selected period.")
@@ -2355,6 +2437,37 @@ elif page == "System Monitoring":
                         st.info(status)
                     else:
                         st.success(status)
+
+        retraining_app = next(
+            (app for app in apps
+             if str(app.get("name", "")).startswith(("afrimarket-retrain", "afrimarket-fraud-train"))),
+            None,
+        )
+        info = model_info()
+
+        with columns[0]:
+            with st.container(border=True):
+                st.markdown("**Model Retraining**")
+                last = info["last_run"] if info else None
+                if retraining_app:
+                    st.info("Running now")
+                elif last is None:
+                    st.info("No runs yet")
+                elif last["event"] == "failed":
+                    st.error("Last run failed")
+                elif last["event"] == "skipped":
+                    st.warning("Last run skipped")
+                elif bool(last["promoted"]):
+                    st.success("New model promoted")
+                elif last["event"] == "retrain":
+                    st.success("Kept current model")
+                else:
+                    st.success("Up to date")
+                if last is not None:
+                    st.caption(f"Last run: {to_central(last['run_at']).strftime('%b %d, %I:%M %p')}"
+                               + (f" · {last['reason']}" if last["reason"] else ""))
+                st.caption("Runs nightly when scheduled with install_nightly.sh, "
+                           "and waits while traffic is high.")
 
         with columns[2]:
             with st.container(border=True):
@@ -2665,7 +2778,8 @@ elif page == "Model & Retraining":
                 lambda x: "Promoted" if x["promoted"]
                 else ("Dry run" if x["dry_run"] else
                       {"retrain": "Kept live model", "rollback": "Rolled back",
-                       "thresholds": "Cut-offs changed"}.get(x["event"], x["event"])),
+                       "thresholds": "Cut-offs changed", "skipped": "Skipped",
+                       "failed": "Failed"}.get(x["event"], x["event"])),
                 axis=1
             )
             history = history.rename(columns={
