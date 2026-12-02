@@ -1299,6 +1299,8 @@ def render_retraining_section(retraining_app=None):
                 f"Both models scored on the newest {fmt(r['rows_compared'], 'int')} "
                 f"of {fmt(r['rows_total'], 'int')} transactions, which neither trained on"
             )
+            if r.get("label_note"):
+                st.caption(f"Labels used: dataset labels, with {r['label_note']}.")
             comparison = pd.DataFrame({
                 "Measure": ["AUC-PR (main score)", "Fraud dollars caught",
                             "False alarms", "Net savings"],
@@ -1336,9 +1338,13 @@ def render_retraining_section(retraining_app=None):
             "live_auc_pr": "Live AUC-PR", "candidate_auc_pr": "New AUC-PR",
             "review_at": "REVIEW at", "block_at": "BLOCK at", "reason": "Why",
         })
+        shown = ["When", "Result", "Rows", "Live AUC-PR", "New AUC-PR",
+                 "REVIEW at", "BLOCK at", "Why"]
+        if "label_note" in history.columns:
+            history = history.rename(columns={"label_note": "Labels"})
+            shown.append("Labels")
         st.dataframe(
-            history[["When", "Result", "Rows", "Live AUC-PR", "New AUC-PR",
-                     "REVIEW at", "BLOCK at", "Why"]],
+            history[shown],
             hide_index=True, use_container_width=True
         )
 

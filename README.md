@@ -443,6 +443,8 @@ The streaming job archives every transaction it scores in HDFS (`/fraud/stream/m
 2. **Train a candidate** with the same `train_fraud_model.py` used for the first model (same features, time split, model comparison and threshold choice). It is saved to `/shared_data/member2_fraud_model_candidate`.
 3. **Compare and promote** (`retraining/compare_and_promote.py`). Scores the live model and the candidate on the same newest 15% of transactions, which neither model trained on. The candidate replaces the live model only if its AUC-PR is higher. Before replacing it, the live model and thresholds are copied to `/shared_data/member2_fraud_model_previous`. Every run is logged to `/fraud/retrain/log`.
 
+**Where the labels come from.** Each transaction starts with its dataset label (`isFraud`). Analyst decisions on investigation cases replace it: DECLINE = fraud, APPROVE = legitimate. Customer complaints go back to retraining only after review: each "Unauthorized Charge" or "Suspicious Seller" complaint opens an investigation case (if the transaction has none), and once an analyst decides that case, the decision is the label. Unreviewed complaints are never used, because in our data only about 26% and 15% of those complaints are real fraud. New analyst decisions count toward the 500-new-rows rule. Each run logs the label counts, shown in the Model Retraining section of System Monitoring. Details in `retraining/labels.py`.
+
 **Before the first run** the history and the first model must be in HDFS (see `README_Bintou.md`), and the `spark-streaming` service should have scored some transactions so there is new data to learn from. `retrain.sh` checks this and tells you what is missing.
 
 Run it from the repository folder while the stack is up:

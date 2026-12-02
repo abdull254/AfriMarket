@@ -48,6 +48,8 @@ ap.add_argument("--min-gain", type=float, default=0.0,
                 help="candidate must beat the live AUC-PR by more than this")
 ap.add_argument("--dry-run", action="store_true", help="compare only, never promote")
 ap.add_argument("--rollback", action="store_true", help="restore <live>_previous and exit")
+ap.add_argument("--label-stats", default=None,
+                help="label counts written by prepare_retrain_data.py (JSON)")
 args = ap.parse_args()
 
 spark = SparkSession.builder.appName("afrimarket-retrain-compare").getOrCreate()
@@ -166,14 +168,22 @@ elif live is not None:
     in_use = (live["review_at"], live["block_at"])
 else:
     in_use = (None, None)
+label_stats = {}
+if args.label_stats and os.path.exists(args.label_stats):
+    with open(args.label_stats) as f:
+        label_stats = json.load(f)
+if label_stats:
+    print("Labels: " + label_stats.get("note", ""))
 model_log.record("retrain", *in_use, live=live, candidate=candidate, promoted=promote,
-                 dry_run=args.dry_run, reason=reason, rows_total=rows_total, rows_compared=n_test)
+                 dry_run=args.dry_run, reason=reason, rows_total=rows_total, rows_compared=n_test,
+                 label_note=label_stats.get("note"))
 
 entry = {
     "run_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     "rows_total": rows_total, "rows_compared": n_test,
     "live": live, "candidate": candidate,
     "promoted": promote, "dry_run": args.dry_run, "reason": reason,
+    "labels": label_stats or None,
 }
 # A dry run is not a retrain, so it does not reset the "new rows" counter.
 if not args.dry_run:

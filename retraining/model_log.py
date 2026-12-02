@@ -3,7 +3,8 @@ Records retraining events in MySQL (table retrain_runs) for the dashboard's
 Model & Retraining page. Logging never breaks retraining: if MySQL is not
 reachable, it prints a warning and carries on.
 
-event: "retrain" | "rollback" | "thresholds"
+event: "retrain" | "rollback" | "thresholds" | "skipped" | "failed"
+label_note: where the labels came from (analyst decisions, complaints), see labels.py
 review_at / block_at: the cut-offs the live model uses AFTER this event.
 """
 import os
@@ -24,13 +25,17 @@ CREATE TABLE IF NOT EXISTS retrain_runs (
     live_net_savings DOUBLE, candidate_net_savings DOUBLE,
     review_at DOUBLE,
     block_at DOUBLE,
+    label_note VARCHAR(255),
     PRIMARY KEY (run_id)
 )"""
+
+# Tables created before label_note existed get the column on the next log.
+ADD_LABEL_NOTE = "ALTER TABLE retrain_runs ADD COLUMN label_note VARCHAR(255)"
 
 COLUMNS = ["event", "promoted", "dry_run", "reason", "rows_total", "rows_compared",
            "live_auc_pr", "candidate_auc_pr", "live_pct_caught", "candidate_pct_caught",
            "live_false_positives", "candidate_false_positives",
-           "live_net_savings", "candidate_net_savings", "review_at", "block_at"]
+           "live_net_savings", "candidate_net_savings", "review_at", "block_at", "label_note"]
 
 
 def record(event, review_at=None, block_at=None, live=None, candidate=None, **fields):
@@ -41,8 +46,9 @@ def record(event, review_at=None, block_at=None, live=None, candidate=None, **fi
             row[f"{prefix}_pct_caught"] = m.get("pct_fraud_dollars_caught")
             row[f"{prefix}_false_positives"] = m.get("false_positives")
             row[f"{prefix}_net_savings"] = m.get("net_savings")
-    if "reason" in row and row["reason"]:
-        row["reason"] = str(row["reason"])[:255]
+    for key in ("reason", "label_note"):
+        if row.get(key):
+            row[key] = str(row[key])[:255]
     try:
         import pymysql
         conn = pymysql.connect(
@@ -53,6 +59,9 @@ def record(event, review_at=None, block_at=None, live=None, candidate=None, **fi
         try:
             with conn.cursor() as cur:
                 cur.execute(CREATE)
+                cur.execute("SHOW COLUMNS FROM retrain_runs LIKE 'label_note'")
+                if not cur.fetchone():
+                    cur.execute(ADD_LABEL_NOTE)
                 cur.execute(f"INSERT INTO retrain_runs ({', '.join(COLUMNS)}) "
                             f"VALUES ({', '.join(['%s'] * len(COLUMNS))})",
                             [row.get(c) for c in COLUMNS])
