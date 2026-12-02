@@ -583,7 +583,7 @@ def transaction_line_chart(trend):
             "Series:N",
             alt.Tooltip("Transactions:Q", format=","),
         ],
-    ).properties(height=300).interactive()
+    ).properties(height=300)
 
 
 def risk_distribution_chart(data):
@@ -638,7 +638,7 @@ def flagged_rate_chart(trend):
             alt.Tooltip("flagged_rate:Q", title="Flagged rate", format=".1%"),
             alt.Tooltip("total:Q", title="Transactions"),
         ],
-    ).properties(height=280).interactive()
+    ).properties(height=280)
 
 
 def get_scores(bounds=None, decisions=None, search=""):
@@ -1180,6 +1180,177 @@ def fmt(value, style):
     return f"{float(value):.3f}"
 
 
+def to_central(value):
+    """MySQL TIMESTAMP values come back as naive UTC; show them in Central time."""
+    stamp = pd.Timestamp(value)
+    if stamp.tzinfo is None:
+        stamp = stamp.tz_localize("UTC")
+    return stamp.tz_convert(REPORT_TZ)
+
+
+def model_info():
+    """Current model facts for the Overview, Management and Monitoring pages.
+    Returns None when no retrain has been logged yet or MySQL is unavailable."""
+    try:
+        runs = get_retrain_runs()
+    except Exception:
+        return None
+    if runs.empty:
+        return None
+    promoted = runs[runs["promoted"].astype(bool)]
+    cutoffs = runs[runs["review_at"].notna()]
+    return {
+        "last_run": runs.iloc[0],
+        "last_promotion": promoted.iloc[0] if not promoted.empty else None,
+        "promotion_times": [to_central(t) for t in promoted["run_at"]],
+        "review_at": cutoffs.iloc[0]["review_at"] if not cutoffs.empty else None,
+        "block_at": cutoffs.iloc[0]["block_at"] if not cutoffs.empty else None,
+    }
+
+
+def with_model_changes(chart, trend, info):
+    """Overlay a dotted 'New model' line at each promotion inside the chart's time range."""
+    if not info or not info["promotion_times"] or trend.empty:
+        return chart
+    start, end = trend["bucket"].min(), trend["bucket"].max()
+    times = [t for t in info["promotion_times"] if start <= t <= end]
+    if not times:
+        return chart
+    marks = pd.DataFrame({"when": [t.tz_localize(None) for t in times], "label": "New model"})
+    rule = alt.Chart(marks).mark_rule(color="#334155", strokeDash=[5, 4], strokeWidth=1.5).encode(
+        x="when:T",
+        tooltip=[alt.Tooltip("when:T", title="New model went live", format="%b %d, %H:%M")],
+    )
+    text = alt.Chart(marks).mark_text(
+        align="left", baseline="top", dx=4, color="#334155", fontSize=11, fontWeight="bold"
+    ).encode(x="when:T", y=alt.value(2), text="label:N")
+    return alt.layer(chart, rule, text)
+
+
+def render_retraining_section(retraining_app=None):
+    """Model retraining status, latest comparison and history (System Monitoring)."""
+    st.subheader("Model Retraining")
+    st.caption(
+        "Each night the model is retrained on the latest transactions and "
+        "replaces the live model only if it scores better on the newest data. "
+        "Scheduled with ./retraining/install_nightly.sh; it waits while traffic is high."
+    )
+
+    try:
+        runs = get_retrain_runs()
+
+        if runs.empty:
+            st.info(
+                "Running now" if retraining_app else
+                "No retraining has run yet. Run ./retraining/retrain.sh on the VM, "
+                "or wait for the nightly run."
+            )
+            return
+        retrains = runs[(runs["event"] == "retrain") & (~runs["dry_run"].astype(bool))]
+        cutoffs = runs[runs["review_at"].notna()]
+        promotions = runs[runs["promoted"].astype(bool)]
+        latest = runs.iloc[0]
+
+        col1, col2, col3, col4 = st.columns(4)
+        col1.metric(
+            "Last retrain",
+            to_central(retrains.iloc[0]["run_at"]).strftime("%b %d")
+            if not retrains.empty else "–"
+        )
+        col2.metric(
+            "Model last replaced",
+            to_central(promotions.iloc[0]["run_at"]).strftime("%b %d")
+            if not promotions.empty else "Never"
+        )
+        col3.metric(
+            "REVIEW cut-off",
+            fmt(cutoffs.iloc[0]["review_at"], "num") if not cutoffs.empty else "–"
+        )
+        col4.metric(
+            "BLOCK cut-off",
+            fmt(cutoffs.iloc[0]["block_at"], "num") if not cutoffs.empty else "–"
+        )
+
+        st.divider()
+
+        when = to_central(latest["run_at"]).strftime("%b %d, %I:%M %p")
+        why = f" {latest['reason']}" if latest["reason"] else ""
+        if retraining_app:
+            st.info("Retraining is running now.")
+        elif latest["event"] == "failed":
+            st.error(f"Last run failed ({when}).{why}")
+        elif latest["event"] == "skipped":
+            st.warning(f"Last run skipped ({when}).{why}")
+        elif bool(latest["promoted"]):
+            st.success(f"Last run: new model promoted ({when}).{why}")
+        elif bool(latest["dry_run"]):
+            st.info(f"Last run was a dry run, compare only ({when}).{why}")
+        elif latest["event"] == "retrain":
+            st.success(f"Last run: kept the current model ({when}).{why}")
+        else:
+            st.success(f"Up to date. Last change {when}.{why}")
+
+        last = runs[runs["event"] == "retrain"]
+        if not last.empty:
+            r = last.iloc[0]
+
+            st.markdown("**Latest comparison**")
+            st.caption(
+                f"Both models scored on the newest {fmt(r['rows_compared'], 'int')} "
+                f"of {fmt(r['rows_total'], 'int')} transactions, which neither trained on"
+            )
+            comparison = pd.DataFrame({
+                "Measure": ["AUC-PR (main score)", "Fraud dollars caught",
+                            "False alarms", "Net savings"],
+                "Live model": [fmt(r["live_auc_pr"], "num"),
+                               fmt(r["live_pct_caught"], "pct"),
+                               fmt(r["live_false_positives"], "int"),
+                               fmt(r["live_net_savings"], "money")],
+                "New model": [fmt(r["candidate_auc_pr"], "num"),
+                              fmt(r["candidate_pct_caught"], "pct"),
+                              fmt(r["candidate_false_positives"], "int"),
+                              fmt(r["candidate_net_savings"], "money")],
+            })
+            st.dataframe(comparison, hide_index=True, use_container_width=True)
+
+            trend = last.sort_values("run_at")[["run_at", "live_auc_pr", "candidate_auc_pr"]]
+            trend = trend.rename(columns={"live_auc_pr": "Live model",
+                                          "candidate_auc_pr": "New model"})
+            if len(trend) > 1:
+                st.markdown("**AUC-PR over retrains**")
+                st.line_chart(trend.set_index("run_at"))
+
+        st.markdown("**History**")
+        history = runs.copy()
+        history["run_at"] = history["run_at"].map(lambda t: to_central(t).strftime("%b %d, %I:%M %p"))
+        history["Result"] = history.apply(
+            lambda x: "Promoted" if x["promoted"]
+            else ("Dry run" if x["dry_run"] else
+                  {"retrain": "Kept live model", "rollback": "Rolled back",
+                   "thresholds": "Cut-offs changed", "skipped": "Skipped",
+                   "failed": "Failed"}.get(x["event"], x["event"])),
+            axis=1
+        )
+        history = history.rename(columns={
+            "run_at": "When", "rows_total": "Rows",
+            "live_auc_pr": "Live AUC-PR", "candidate_auc_pr": "New AUC-PR",
+            "review_at": "REVIEW at", "block_at": "BLOCK at", "reason": "Why",
+        })
+        st.dataframe(
+            history[["When", "Result", "Rows", "Live AUC-PR", "New AUC-PR",
+                     "REVIEW at", "BLOCK at", "Why"]],
+            hide_index=True, use_container_width=True
+        )
+
+        st.caption(
+            "After a promotion or a cut-off change, the streaming job must be "
+            "restarted to start scoring with the new model."
+        )
+
+    except mysql.connector.Error:
+        st.error("Unable to retrieve retraining data from MySQL.")
+
+
 logo_path = Path(__file__).with_name("afrimarket_logo.png")
 with st.sidebar:
     if logo_path.is_file():
@@ -1198,7 +1369,6 @@ with st.sidebar:
         "Complaints": "Complaints",
         "Management": "Management",
         "System Monitoring": "System Monitoring",
-        "Model & Retraining": "Model & Retraining",
     }
 
     if "active_page" not in st.session_state:
@@ -1323,7 +1493,7 @@ if page == "Overview":
                 trend = transaction_trend(bounds, period)
 
                 if not trend.empty:
-                    st.altair_chart(transaction_line_chart(trend), use_container_width=True)
+                    st.altair_chart(transaction_line_chart(trend).interactive(), use_container_width=True)
 
                 left, right = st.columns(2)
 
@@ -1343,9 +1513,18 @@ if page == "Overview":
                 r2.metric("Flagged Transactions", f"{flagged:,}")
                 r3.metric("Flagged Rate", f"{flagged_rate:.1%}")
 
+                info = model_info()
+                if info and info["review_at"] is not None:
+                    updated = (to_central(info["last_promotion"]["run_at"]).strftime("%b %d")
+                               if info["last_promotion"] is not None else "not yet retrained")
+                    st.caption(
+                        f":material/model_training: Scored by the model updated {updated} · "
+                        f"REVIEW at {info['review_at']:.2f} · BLOCK at {info['block_at']:.2f}"
+                    )
+
                 if not trend.empty:
                     st.subheader("Flagged Rate Trend")
-                    st.altair_chart(flagged_rate_chart(trend), use_container_width=True)
+                    st.altair_chart(flagged_rate_chart(trend).interactive(), use_container_width=True)
 
             else:
                 st.info("No transactions were recorded during the selected period.")
@@ -2131,6 +2310,26 @@ elif page == "Management":
 
         st.caption("Changes are compared with the preceding interval of equal duration. pp = percentage points.")
 
+        info = model_info()
+        st.subheader("Model Performance")
+        if info and info["last_promotion"] is not None:
+            m = info["last_promotion"]
+            k1, k2, k3, k4 = st.columns(4)
+            k1.metric(":material/model_training: Model AUC-PR", fmt(m["candidate_auc_pr"], "num"),
+                      delta=(f"{m['candidate_auc_pr'] - m['live_auc_pr']:+.3f} vs previous"
+                             if pd.notna(m["live_auc_pr"]) else None),
+                      help="Precision-recall score on the newest transactions, which the model never trained on.")
+            k2.metric("Fraud Dollars Caught", fmt(m["candidate_pct_caught"], "pct"),
+                      help="Share of fraud dollars sent to REVIEW or BLOCK on that held-out data.")
+            k3.metric("Model Updated", to_central(m["run_at"]).strftime("%b %d, %Y"))
+            k4.metric("REVIEW / BLOCK at",
+                      f"{fmt(info['review_at'], 'num')} / {fmt(info['block_at'], 'num')}")
+            st.caption("Dotted lines on the trend charts below mark when a new model went live. "
+                       "Details under Model Retraining on the System Monitoring page.")
+        else:
+            st.info("No retrained model yet. Model results appear here after the first retrain "
+                    "(see Model Retraining on the System Monitoring page).")
+
         st.divider()
 
         if total:
@@ -2139,7 +2338,10 @@ elif page == "Management":
             trend = transaction_trend(bounds, period)
 
             if not trend.empty:
-                st.altair_chart(transaction_line_chart(trend), use_container_width=True)
+                st.altair_chart(
+                    with_model_changes(transaction_line_chart(trend), trend, info).interactive(),
+                    use_container_width=True,
+                )
 
             st.subheader("Model Decision Analysis")
 
@@ -2168,7 +2370,10 @@ elif page == "Management":
 
             if not trend.empty:
                 st.subheader("Fraud Risk Trend")
-                st.altair_chart(flagged_rate_chart(trend), use_container_width=True)
+                st.altair_chart(
+                    with_model_changes(flagged_rate_chart(trend), trend, info).interactive(),
+                    use_container_width=True,
+                )
 
         else:
             st.info("No transactions were recorded during the selected period.")
@@ -2356,6 +2561,11 @@ elif page == "System Monitoring":
                     else:
                         st.success(status)
 
+        retraining_app = next(
+            (app for app in apps
+             if str(app.get("name", "")).startswith(("afrimarket-retrain", "afrimarket-fraud-train"))),
+            None,
+        )
         with columns[2]:
             with st.container(border=True):
                 st.markdown("**Streaming Pipeline**")
@@ -2365,6 +2575,9 @@ elif page == "System Monitoring":
                     st.warning("Status unknown")
                 else:
                     st.warning("Not detected")
+
+        st.divider()
+        render_retraining_section(retraining_app)
 
         st.divider()
         st.subheader("Spark Distributed Processing")
@@ -2574,115 +2787,3 @@ elif page == "System Monitoring":
         st.caption("Historical benchmarks, not live throughput. Runs were not controlled experiments and used different transaction ranges.")
 
     render_system_monitoring()
-
-
-elif page == "Model & Retraining":
-    st.title("Model & Retraining")
-    st.caption(
-        "Each night the model is retrained on the latest transactions and "
-        "replaces the live model only if it scores better on the newest data"
-    )
-
-    if st.button("↻ Refresh"):
-        st.rerun()
-
-    try:
-        runs = get_retrain_runs()
-
-        if runs.empty:
-            st.info(
-                "No retraining has run yet. Run ./retraining/retrain.sh on the VM, "
-                "or wait for the nightly run."
-            )
-
-        else:
-            retrains = runs[(runs["event"] == "retrain") & (~runs["dry_run"].astype(bool))]
-            cutoffs = runs[runs["review_at"].notna()]
-            promotions = runs[runs["promoted"].astype(bool)]
-            latest = runs.iloc[0]
-
-            col1, col2, col3, col4 = st.columns(4)
-            col1.metric(
-                "Last retrain (UTC)",
-                retrains.iloc[0]["run_at"].strftime("%m/%d %H:%M")
-                if not retrains.empty else "–"
-            )
-            col2.metric(
-                "Model last replaced (UTC)",
-                promotions.iloc[0]["run_at"].strftime("%m/%d %H:%M")
-                if not promotions.empty else "Never"
-            )
-            col3.metric(
-                "REVIEW cut-off",
-                fmt(cutoffs.iloc[0]["review_at"], "num") if not cutoffs.empty else "–"
-            )
-            col4.metric(
-                "BLOCK cut-off",
-                fmt(cutoffs.iloc[0]["block_at"], "num") if not cutoffs.empty else "–"
-            )
-
-            st.divider()
-
-            last = runs[runs["event"] == "retrain"]
-            if not last.empty:
-                r = last.iloc[0]
-                if bool(r["promoted"]):
-                    st.success(f"Latest run: new model promoted. {r['reason']}")
-                elif bool(r["dry_run"]):
-                    st.info(f"Latest run was a dry run (compare only). {r['reason']}")
-                else:
-                    st.warning(f"Latest run: kept the live model. {r['reason']}")
-
-                st.subheader("Latest comparison")
-                st.caption(
-                    f"Both models scored on the newest {fmt(r['rows_compared'], 'int')} "
-                    f"of {fmt(r['rows_total'], 'int')} transactions, which neither trained on"
-                )
-                comparison = pd.DataFrame({
-                    "Measure": ["AUC-PR (main score)", "Fraud dollars caught",
-                                "False alarms", "Net savings"],
-                    "Live model": [fmt(r["live_auc_pr"], "num"),
-                                   fmt(r["live_pct_caught"], "pct"),
-                                   fmt(r["live_false_positives"], "int"),
-                                   fmt(r["live_net_savings"], "money")],
-                    "New model": [fmt(r["candidate_auc_pr"], "num"),
-                                  fmt(r["candidate_pct_caught"], "pct"),
-                                  fmt(r["candidate_false_positives"], "int"),
-                                  fmt(r["candidate_net_savings"], "money")],
-                })
-                st.dataframe(comparison, hide_index=True, use_container_width=True)
-
-                trend = last.sort_values("run_at")[["run_at", "live_auc_pr", "candidate_auc_pr"]]
-                trend = trend.rename(columns={"live_auc_pr": "Live model",
-                                              "candidate_auc_pr": "New model"})
-                if len(trend) > 1:
-                    st.subheader("AUC-PR over retrains")
-                    st.line_chart(trend.set_index("run_at"))
-
-            st.subheader("History")
-            history = runs.copy()
-            history["Result"] = history.apply(
-                lambda x: "Promoted" if x["promoted"]
-                else ("Dry run" if x["dry_run"] else
-                      {"retrain": "Kept live model", "rollback": "Rolled back",
-                       "thresholds": "Cut-offs changed"}.get(x["event"], x["event"])),
-                axis=1
-            )
-            history = history.rename(columns={
-                "run_at": "When", "rows_total": "Rows",
-                "live_auc_pr": "Live AUC-PR", "candidate_auc_pr": "New AUC-PR",
-                "review_at": "REVIEW at", "block_at": "BLOCK at", "reason": "Why",
-            })
-            st.dataframe(
-                history[["When", "Result", "Rows", "Live AUC-PR", "New AUC-PR",
-                         "REVIEW at", "BLOCK at", "Why"]],
-                hide_index=True, use_container_width=True
-            )
-
-            st.caption(
-                "After a promotion or a cut-off change, the streaming job must be "
-                "restarted to start scoring with the new model."
-            )
-
-    except mysql.connector.Error:
-        st.error("Unable to retrieve retraining data from MySQL.")
