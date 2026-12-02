@@ -13,7 +13,8 @@ AfriMarket fraud model (CIS641 Group 6).
 Usage:
   spark-submit --py-files features.py train_fraud_model.py \
       --transactions data/afrimarket_transactions.csv [--identity train_identity.csv] \
-      --model-dir fraud_model [--results-dir results] [--fp-cost 15]
+      --model-dir fraud_model [--results-dir results] [--fp-cost 15] \
+      [--review-at 0.5] [--block-at 0.9]   # set the cut-offs by hand instead
 """
 import argparse
 import json
@@ -41,6 +42,10 @@ ap.add_argument("--val-fraction", type=float, default=0.15)
 ap.add_argument("--test-fraction", type=float, default=0.15)
 ap.add_argument("--block-precision", type=float, default=0.8,
                 help="BLOCK only at cut-offs where at least this share of flagged orders is fraud")
+ap.add_argument("--review-at", type=float,
+                help="use this REVIEW cut-off instead of the one picked by dollars (0.05 steps)")
+ap.add_argument("--block-at", type=float,
+                help="use this BLOCK cut-off instead of the picked one (0.05 steps)")
 args = ap.parse_args()
 os.makedirs(args.results_dir, exist_ok=True)
 
@@ -183,6 +188,19 @@ best_model, best_val, best_test = fitted[best]
 val_sweep = sweep(best_val, args.fp_cost)
 test_sweep = sweep(best_test, args.fp_cost)
 review_at, block_at, block_reached = pick_thresholds(val_sweep)
+for name, value in [("--review-at", args.review_at), ("--block-at", args.block_at)]:
+    if value is not None and round(value, 2) not in GRID:
+        raise SystemExit(f"{name} must be one of {GRID}")
+if args.review_at is not None:
+    print(f"REVIEW cut-off set by hand: {args.review_at} (picked by dollars: {review_at})")
+    review_at = round(args.review_at, 2)
+if args.block_at is not None:
+    print(f"BLOCK cut-off set by hand: {args.block_at} (picked: {block_at})")
+    block_at = round(args.block_at, 2)
+if block_at < review_at and args.block_at is None:
+    block_at = review_at
+if block_at < review_at:
+    raise SystemExit(f"BLOCK cut-off {block_at} is below REVIEW cut-off {review_at}")
 test_row = at(test_sweep, review_at)
 monthly = test_row["net_savings"] / test_days * 30 if test_days > 0 else float("nan")
 test_block = at(test_sweep, block_at)

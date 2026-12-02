@@ -15,7 +15,7 @@ BASE_NUMERIC = ["TransactionAmt", "card1", "card2", "card3", "card5", "addr1", "
 CATEGORICAL = ["ProductCD", "card4", "card6", "P_emaildomain", "R_emaildomain", "DeviceType"]
 
 ENGINEERED = ["hour_of_day", "amt_cents", "uid_prev_txns", "txns_last_1h", "txns_last_24h",
-              "secs_since_last_txn", "amt_vs_uid_mean"]
+              "secs_since_last_txn", "amt_vs_uid_mean", "amt_last_1h", "amt_last_24h"]
 NUMERIC = BASE_NUMERIC + ENGINEERED
 
 # Raw card / address numbers are identifiers, not quantities. The no-IDs model
@@ -73,5 +73,11 @@ def add_features(df):
           .withColumn("txns_last_24h", F.count("*").over(by_uid_time.rangeBetween(-86400, -1)))
           .withColumn("secs_since_last_txn", F.col(TIME) - F.max(TIME).over(earlier))
           .withColumn("amt_vs_uid_mean",
-                      F.col("TransactionAmt") / F.avg("TransactionAmt").over(earlier)))
+                      F.col("TransactionAmt") / F.avg("TransactionAmt").over(earlier))
+          # Spend velocity: dollars the same customer spent in the last hour / day
+          # (0 if nothing). A burst of spending on one card is a classic fraud sign.
+          .withColumn("amt_last_1h", F.coalesce(
+              F.sum("TransactionAmt").over(by_uid_time.rangeBetween(-3600, -1)), F.lit(0.0)))
+          .withColumn("amt_last_24h", F.coalesce(
+              F.sum("TransactionAmt").over(by_uid_time.rangeBetween(-86400, -1)), F.lit(0.0))))
     return fill_missing(df)
