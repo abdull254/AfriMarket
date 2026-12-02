@@ -31,3 +31,7 @@ __pycache__/
 
 # Spark dependency cache (generated)
 spark_processing/ivy2/
+
+# Test cache
+.pytest_cache/
+retraining/nightly.log

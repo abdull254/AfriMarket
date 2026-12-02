@@ -46,9 +46,14 @@ The system is designed to:
               |       |
              HDFS    MySQL
               |       |
-              +---+---+
-                  |
-             Streamlit Dashboard
+              |       +---- Streamlit Dashboard
+              |
+     Raw events archived in HDFS
+              |
+     Retraining job (retraining/retrain.sh)
+     train candidate -> compare with live model
+              |
+     promote only if better -> back to MLlib model
 
           Cassandra stores complaint records
           for complaint investigation and lookup.
@@ -83,6 +88,7 @@ The system is designed to:
 - `complaint_analysis.py` – complaint keyword tagging and link to transactions.
 - `tests/`, `parity_test.py` – feature tests and the training-vs-live feature check.
 - `results/` – outputs from the latest training run.
+- `retraining/` – the retraining loop: rebuild the training set, train a candidate, promote it only if it beats the live model. Runs nightly when traffic is low (`install_nightly.sh`).
 - `README_ML.md` – full details of the model, results, and live features.
 
 Trained model files are not stored in Git. Running `train_fraud_model.py` creates them.
@@ -426,6 +432,58 @@ The default maximum Kafka offsets per trigger is 500. The Spark master container
 On its first run the job prints `Seeded Redis with 24,000 historical transactions`. Later runs print `Redis already seeded`.
 
 Do not launch a second copy of the same streaming job against the existing checkpoint.
+
+### 12.1 Retraining the model
+
+The streaming job archives every transaction it scores in HDFS (`/fraud/stream/member2_raw_history`). The retraining job turns that archive into a new model, and only puts it live if it is better than the current one.
+
+`retraining/retrain.sh` runs on the host (outside the containers), against the Docker setup in `compose.yaml` (`afrimarket-spark-master`, `hadoop`, `afrimarket-mysql`), and does three steps:
+
+1. **Build the training set** (`retraining/prepare_retrain_data.py`). Combines the historical baseline (`/fraud/processed/member2_transaction_history`) with the archived stream events, drops duplicate TransactionIDs, and writes `/fraud/retrain/input_csv`. If fewer than 500 transactions are new since the last retrain, it stops here and keeps the live model.
+2. **Train a candidate** with the same `train_fraud_model.py` used for the first model (same features, time split, model comparison and threshold choice). It is saved to `/shared_data/member2_fraud_model_candidate`.
+3. **Compare and promote** (`retraining/compare_and_promote.py`). Scores the live model and the candidate on the same newest 15% of transactions, which neither model trained on. The candidate replaces the live model only if its AUC-PR is higher. Before replacing it, the live model and thresholds are copied to `/shared_data/member2_fraud_model_previous`. Every run is logged to `/fraud/retrain/log`.
+
+**Before the first run** the history and the first model must be in HDFS (see `README_Bintou.md`), and the `spark-streaming` service should have scored some transactions so there is new data to learn from. `retrain.sh` checks this and tells you what is missing.
+
+Run it from the repository folder while the stack is up:
+
+    ./retraining/retrain.sh
+
+Useful options:
+
+    ./retraining/retrain.sh --dry-run    # train and compare, but never replace the live model
+    ./retraining/retrain.sh --force      # retrain even if few new transactions arrived
+    ./retraining/retrain.sh --rollback   # put the previous model back
+
+**Changing the REVIEW cut-off.** Training picks the REVIEW and BLOCK cut-offs that save the most money on validation. To set them yourself:
+
+    ./retraining/set_thresholds.sh              # show the current cut-offs
+    ./retraining/set_thresholds.sh 0.5          # REVIEW at 0.5 (BLOCK unchanged)
+    ./retraining/set_thresholds.sh 0.5 0.9      # REVIEW at 0.5, BLOCK at 0.9
+
+A lower REVIEW cut-off sends more orders to analysts and catches more fraud; a higher one gives fewer false alarms. Restart the stream afterwards (`docker compose restart spark-streaming`). Retraining picks new cut-offs each time; to keep your own, run it as `REVIEW_AT=0.5 ./retraining/retrain.sh` (values in 0.05 steps).
+
+The comparison table and the training reports are saved in the Spark master container under `/tmp/afrimarket-retrain/results/<date-time>/` (the scripts are copied there too, because `/shared_data` is read-only). To see past decisions:
+
+    docker exec hadoop hdfs dfs -cat '/fraud/retrain/log/*.json'
+
+The `spark-streaming` service uses at most `SPARK_CORES_MAX` Spark cores (default 1), so retraining can run while it keeps scoring.
+
+**After a promotion, restart the stream** with `docker compose restart spark-streaming`. The running job keeps the model it loaded at startup, and the checkpoint makes it continue where it stopped.
+
+**Features.** `features.py` and `spark_processing/features.py` must stay identical: training uses the first, the streaming image uses the second (it is copied into the image, so rebuild it after a change with `docker compose build spark-streaming`).
+
+**Dashboard.** Every retrain, rollback and cut-off change is also saved to the MySQL table `retrain_runs`, and the dashboard's **Model & Retraining** page shows the last retrain, whether the model was replaced and why, the live vs new model scores, the current cut-offs and the history.
+
+**Nightly retraining.** Retraining uses a lot of Spark CPU and memory, so it runs at night when the shop has the least traffic and live scoring is not slowed down. Turn it on once on the VM:
+
+    ./retraining/install_nightly.sh          # every night at 2:00 AM, VM local time
+    ./retraining/install_nightly.sh 3:30     # or another time
+    ./retraining/install_nightly.sh --remove # turn it off
+
+This adds a cron job that runs `retrain.sh --nightly`. Before training, the nightly run checks live traffic in MySQL (`scores` written in the last 15 minutes). If more than 20 transactions a minute are still arriving, it waits and checks again every 15 minutes. If it is still busy after 3 hours, it skips that night and keeps the live model. The limits can be changed with the `MAX_TXN_PER_MIN`, `TRAFFIC_WINDOW_MIN`, `WAIT_STEP_MIN` and `MAX_WAIT_MIN` environment variables. Output goes to `retraining/nightly.log`.
+
+Note: in this project the archived events carry the `isFraud` label from the dataset. In a real shop the label arrives later (chargebacks, confirmed complaints), so only transactions whose outcome is known would be used for retraining.
 
 ## 13. Verifying Results
 

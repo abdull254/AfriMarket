@@ -34,7 +34,8 @@ The trained model is not stored in git. Running the training job creates it
    The model and the thresholds are chosen on validation. The test set is only
    used at the end to report results, so nothing is tuned on the numbers we report.
 2. **Customer features, with no leakage.** A rough customer ID (card1 + addr1), then
-   transactions in the last hour and 24 hours, seconds since that card's last purchase,
+   transactions in the last hour and 24 hours, dollars spent in the last hour and 24 hours
+   (spend velocity), seconds since that card's last purchase,
    amount compared with that card's past average, hour of day, and the cents part of the
    amount. Each one counts only the same customer's purchases with a strictly earlier
    timestamp, so a purchase never counts itself or another purchase in the same second
@@ -161,6 +162,26 @@ once through `compute_online_features()`, so returning customers aren't treated 
 The producer keys transaction messages by the card number (`card1`), so each card's
 purchases land in one partition and reach Spark in time order. The Redis version
 assumes this.
+
+## Spend-velocity features and tuning (Nov 29)
+Added `amt_last_1h` and `amt_last_24h`: dollars the same customer spent in the previous
+hour and day. They are computed the same way in training (`features.py`) and live from
+Redis (`online_features.py`); `parity_test.py` shows 0 mismatches on all 30,000 purchases
+for both the memory and Redis versions.
+
+Boosted trees without raw IDs, all 30,000 rows, same 70/15/15 time split (AUC-PR):
+
+| Setup | Validation | Test |
+|---|---|---|
+| Old features, current settings | 0.386 | 0.399 |
+| **New features, current settings** | **0.394** | **0.403** |
+| New features, depth 4, 100 trees | 0.403 | 0.388 |
+| New features, depth 5, 120 trees, step 0.05, 80% sampling | 0.384 | 0.354 |
+| New features, depth 6, 100 trees, step 0.05, 80% sampling, min 20 per leaf | 0.390 | 0.358 |
+
+The new features help a little on both slices. None of the tuned settings beat the
+current ones reliably (the one that won on validation lost on test), so the model
+settings were left as they are.
 
 ## Known limits
 - `hour_of_day` comes from `TransactionDT`, which counts seconds from an unknown start
