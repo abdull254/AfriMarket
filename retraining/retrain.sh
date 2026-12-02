@@ -3,6 +3,8 @@
 # Docker stack is up (Spark master and Hadoop running).
 #
 #   1. Build the training set: history + everything the stream archived since.
+#      Analyst decisions replace the dataset label (DECLINE = fraud, APPROVE = legit),
+#      and fraud-type complaints open a case for analysts (see retraining/labels.py).
 #   2. Train a candidate model with train_fraud_model.py (same code as the first model).
 #   3. Compare the candidate with the live model on the newest data, and
 #      promote it only if it is better. The old model is kept as a backup.
@@ -37,6 +39,7 @@ TRAFFIC_WINDOW_MIN="${TRAFFIC_WINDOW_MIN:-15}"
 WAIT_STEP_MIN="${WAIT_STEP_MIN:-15}"
 MAX_WAIT_MIN="${MAX_WAIT_MIN:-180}"
 MYSQL_CONTAINER="${MYSQL_CONTAINER:-afrimarket-mysql}"
+CASSANDRA_CONTAINER="${CASSANDRA_CONTAINER:-afrimarket-cassandra}"
 
 FORCE=0; DRY_RUN=""; ROLLBACK=""; NIGHTLY=0
 for arg in "$@"; do
@@ -68,7 +71,7 @@ echo "== $(date) AfriMarket retrain =="
 
 docker exec "$SPARK_CONTAINER" mkdir -p "$WORK"
 for f in features.py train_fraud_model.py retraining/prepare_retrain_data.py \
-         retraining/compare_and_promote.py retraining/model_log.py; do
+         retraining/compare_and_promote.py retraining/model_log.py retraining/labels.py; do
   docker cp "$REPO_DIR/$f" "$SPARK_CONTAINER:$WORK/$(basename "$f")"
 done
 
@@ -131,9 +134,22 @@ if ! hdfs_has /fraud/stream/member2_raw_history; then
   echo "      would only see the same history. Run the stream (spark-streaming) and the producer first."
 fi
 
+# Complaints live in Cassandra; export transaction_id,category for the labelling step.
+# If Cassandra is down, retraining carries on without them.
+complaints_tmp="$(mktemp)"
+docker exec "$CASSANDRA_CONTAINER" cqlsh -e \
+  "PAGING OFF; SELECT transaction_id, complaint_category FROM afrimarket.complaints_by_id;" 2>/dev/null \
+  | awk -F'|' '/^ *[0-9]+ *\|/ { gsub(/^ +| +$/, "", $1); gsub(/^ +| +$/, "", $2); print $1 "," $2 }' \
+  > "$complaints_tmp" || true
+echo "Complaints exported from Cassandra: $(wc -l < "$complaints_tmp")"
+docker cp "$complaints_tmp" "$SPARK_CONTAINER:$WORK/complaints.csv"
+rm -f "$complaints_tmp"
+
 echo "-- Step 1/3: build the training set"
+docker exec "$SPARK_CONTAINER" rm -f "$WORK/label_stats.json"
 rc=0
-submit "$WORK/prepare_retrain_data.py" --min-new-rows "$MIN_NEW_ROWS" || rc=$?
+submit "$WORK/prepare_retrain_data.py" --min-new-rows "$MIN_NEW_ROWS" \
+  --complaints "$WORK/complaints.csv" --stats "$WORK/label_stats.json" || rc=$?
 if [ "$rc" = 3 ]; then
   echo "Not enough new transactions, keeping the live model. Done."
   log_event skipped "fewer than $MIN_NEW_ROWS new transactions since the last retrain"
@@ -152,6 +168,7 @@ submit "$WORK/train_fraud_model.py" \
   ${REVIEW_AT:+--review-at "$REVIEW_AT"} ${BLOCK_AT:+--block-at "$BLOCK_AT"}
 
 echo "-- Step 3/3: compare with the live model and promote if better"
-submit "$WORK/compare_and_promote.py" --results-dir "$RESULTS" $DRY_RUN
+submit "$WORK/compare_and_promote.py" --results-dir "$RESULTS" \
+  --label-stats "$WORK/label_stats.json" $DRY_RUN
 
 echo "Reports saved in $SPARK_CONTAINER:$RESULTS"

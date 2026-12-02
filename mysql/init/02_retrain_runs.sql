@@ -17,5 +17,6 @@ CREATE TABLE IF NOT EXISTS retrain_runs (
     live_net_savings DOUBLE, candidate_net_savings DOUBLE,
     review_at DOUBLE,
     block_at DOUBLE,
+    label_note VARCHAR(255),
     PRIMARY KEY (run_id)
 );
